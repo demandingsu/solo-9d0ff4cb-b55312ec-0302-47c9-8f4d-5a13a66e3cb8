@@ -2,9 +2,10 @@
 """核心领域逻辑：展开实际开课场次、匹配指引、整表核对。"""
 from __future__ import annotations
 
+import heapq
 from collections import defaultdict
 from datetime import date, timedelta
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 from .models import (
     GuidanceEntry,
@@ -88,6 +89,40 @@ def validate_shapes(
 # ---------------------------------------------------------------------------
 # 展开实际开课场次
 # ---------------------------------------------------------------------------
+def iter_sessions(
+    schedules: List[ScheduleEntry],
+):
+    """惰性逐场产出实际开课 (campus, course, day)。
+
+    生成器只持有课表本身与单场游标，不在内存里累积整张清单，
+    供 NDJSON 流式下发使用：服务端额外内存只随输入表规模增长。
+    产出顺序为“课表条目顺序、条目内日期升序”；同一天被多条条目覆盖时
+    会重复产出，由整表核对（duplicate_session）在生效前拦截。
+    """
+    for s in schedules:
+        weekdays = frozenset(s.weekdays)
+        suspended = frozenset(s.suspended_dates)
+        cur = s.start_date
+        while cur <= s.end_date:
+            if cur.isoweekday() in weekdays and cur not in suspended:
+                yield s.campus, s.course, cur
+            cur += timedelta(days=1)
+
+
+def iter_ordered_sessions(
+    schedules: List[ScheduleEntry],
+) -> Iterator[Tuple[str, str, date]]:
+    """按 (校区, 课程, 日期) 升序惰性产出全部实际开课场次。
+
+    用堆对各课表条目（条目内日期天然升序）做归并：堆大小只等于
+    课表条目数（输入表规模），不物化展开后的整张场次清单，
+    因此额外内存只随输入表增长，与展开后的场次总数无关。
+    同一天被多条条目覆盖时会相邻重复产出，由核对环节拦截。
+    """
+    streams = [iter_sessions([s]) for s in schedules]
+    return heapq.merge(*streams)
+
+
 def expand_sessions(
     schedules: List[ScheduleEntry],
 ) -> Tuple[List[dict], Optional[Problem]]:
@@ -100,21 +135,15 @@ def expand_sessions(
     sessions: Dict[Tuple[str, str, str], dict] = {}
     duplicate: Optional[Tuple[str, str, date]] = None
 
-    for s in schedules:
-        weekdays = set(s.weekdays)
-        suspended = set(s.suspended_dates)
-        cur = s.start_date
-        while cur <= s.end_date:
-            if cur.isoweekday() in weekdays and cur not in suspended:
-                key = (s.campus, s.course, cur.isoformat())
-                if key in sessions and duplicate is None:
-                    duplicate = (s.campus, s.course, cur)
-                sessions[key] = {
-                    "campus": s.campus,
-                    "course": s.course,
-                    "date": cur.isoformat(),
-                }
-            cur += timedelta(days=1)
+    for campus, course, cur in iter_ordered_sessions(schedules):
+        key = (campus, course, cur.isoformat())
+        if key in sessions and duplicate is None:
+            duplicate = (campus, course, cur)
+        sessions[key] = {
+            "campus": campus,
+            "course": course,
+            "date": cur.isoformat(),
+        }
 
     ordered = sorted(
         sessions.values(), key=lambda x: (x["campus"], x["course"], x["date"])
@@ -137,12 +166,94 @@ def expand_sessions(
     return ordered, problem
 
 
+def check_sessions_streaming(
+    schedules: List[ScheduleEntry], numbered: List[GuidanceEntry]
+) -> Tuple[bool, int, Optional[Problem]]:
+    """流式整表核对：不在内存里累积场次清单，额外内存只随输入表规模增长。
+
+    分两遍扫描同一个归并流（堆大小仅等于课表条目数，O(1) 游标）：
+    - 第一遍只计数并检出 duplicate_session（全局有序，相同场次必然相邻）；
+    - 无重复后第二遍逐场做指引匹配，问题场次与 check_all_numbered 一致，
+      且此时场次总数已确定，guidance_missed / guidance_ambiguous 的 total
+      与物化版完全相同。
+    返回 (是否通过, 场次总数, 首场问题)。
+    """
+    index = build_guidance_index(numbered)
+
+    # 第一遍：O(k) 内存的重复排课检查 + 去重场次计数
+    total = 0
+    prev: Optional[Tuple[str, str, date]] = None
+    for campus, course, day in iter_ordered_sessions(schedules):
+        if prev is not None and (campus, course, day) == prev:
+            return (
+                False,
+                total,
+                Problem(
+                    campus=campus,
+                    course=course,
+                    date=day,
+                    conflict="duplicate_session",
+                    matched_guidance_no=[],
+                    message=(
+                        f"{campus} 校区 {course} 在 {day.isoformat()} "
+                        f"被多条课表条目同时安排开课，课表自相矛盾"
+                    ),
+                ),
+            )
+        prev = (campus, course, day)
+        total += 1
+
+    # 第二遍：逐场指引匹配（无重复，场次与物化版一一对应）
+    for campus, course, day in iter_ordered_sessions(schedules):
+        hits = [
+            g
+            for g in index.get((campus, course), [])
+            if g.start_date <= day <= g.end_date
+        ]
+        if len(hits) == 0:
+            return (
+                False,
+                total,
+                Problem(
+                    campus=campus,
+                    course=course,
+                    date=day,
+                    conflict="guidance_missed",
+                    matched_guidance_no=[],
+                    message=(
+                        f"{campus} 校区 {course} {day.isoformat()} "
+                        f"的课没有命中任何指引"
+                    ),
+                ),
+            )
+        if len(hits) > 1:
+            nos = [g.no for g in hits]
+            return (
+                False,
+                total,
+                Problem(
+                    campus=campus,
+                    course=course,
+                    date=day,
+                    conflict="guidance_ambiguous",
+                    matched_guidance_no=nos,
+                    message=(
+                        f"{campus} 校区 {course} {day.isoformat()} "
+                        f"的课同时命中 {len(nos)} 条指引：{', '.join(nos)}"
+                    ),
+                ),
+            )
+
+    return True, total, None
+
+
 # ---------------------------------------------------------------------------
 # 指引匹配
 # ---------------------------------------------------------------------------
-def _guidance_index(
+def build_guidance_index(
     guidance: List[GuidanceEntry],
 ) -> Dict[Tuple[str, str], List[GuidanceEntry]]:
+    """按 (校区, 课程) 建指引索引；同组内按起始日期、编号排序，命中顺序稳定。"""
     idx: Dict[Tuple[str, str], List[GuidanceEntry]] = defaultdict(list)
     for g in guidance:
         idx[(g.campus, g.course)].append(g)
@@ -150,6 +261,12 @@ def _guidance_index(
     for key in idx:
         idx[key].sort(key=lambda g: (g.start_date, g.no or ""))
     return idx
+
+
+def _guidance_index(
+    guidance: List[GuidanceEntry],
+) -> Dict[Tuple[str, str], List[GuidanceEntry]]:
+    return build_guidance_index(guidance)
 
 
 def match_guidance(

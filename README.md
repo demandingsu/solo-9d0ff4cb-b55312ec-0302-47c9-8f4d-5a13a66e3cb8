@@ -56,7 +56,7 @@ APP_DB_PATH=./data/app.db uvicorn app.main:app --reload --port 8000
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| POST | `/api/publish` | 提交整套课表+指引，核对通过才生效；失败返回 422 和问题场次 |
+| POST | `/api/publish` | 提交整套课表+指引，核对通过才生效；失败返回 422 和问题场次。加 `?format=ndjson` 逐场流式下发清单 |
 | POST | `/api/validate` | 只预演核对、返回展开的场次，不写库 |
 | GET | `/api/guidance?campus=&course=&date=` | 前台取指引；没开课返回 404 |
 | GET | `/health` | 健康检查与当前生效版本号 |
@@ -87,6 +87,41 @@ curl -X POST http://localhost:8000/api/publish \
 
 实际开课为 2026-12-07（周一）与 2026-12-12（周六）两场；12-09 周三停课、
 12-08 周二非上课日。
+
+### 逐场清单：`?format=ndjson`
+
+给各校区发逐场清单时，在同一个接口加 `?format=ndjson`。核对与写入规则与默认
+JSON 完全一致，只是生效后以 NDJSON（`application/x-ndjson`，每行一条 JSON）
+**逐场流式**返回，而不是一次性返回整包：
+
+```bash
+curl -N -X POST 'http://localhost:8000/api/publish?format=ndjson' \
+  -H 'Content-Type: application/json' -d '{ ...同默认 JSON 的请求体... }'
+```
+
+每行形如：
+
+```json
+{"seq":1,"total":2,"campus":"朝阳校区","course":"成人英语","date":"2026-12-07","guidance_no":"G1","instruction":"调课后到 3 号教学楼 302，提前 10 分钟签到。"}
+{"seq":2,"total":2,"campus":"朝阳校区","course":"成人英语","date":"2026-12-12","guidance_no":"G1","instruction":"调课后到 3 号教学楼 302，提前 10 分钟签到。"}
+```
+
+行为与边界：
+
+- **先生效、后发清单**：仍按原规则核对课表和指引，整套在一个 SQLite 事务里
+  生效之后才开始流式下发；核对失败（422）或写入失败（500，事务回滚）都在
+  发流之前返回普通 JSON 错误，前台继续使用最近一次成功发布的课表和指引。
+- **场次总数与顺序和默认 JSON 一致**：`total` 等于默认响应的 `total_sessions`，
+  各行按 `(校区, 课程, 日期)` 升序、`seq` 从 1 递增，顺序与默认 `sessions` 相同。
+- **内存只随输入表规模增长**：核对与清单生成都用堆归并逐场产出
+  （堆大小等于课表条目数），不在内存里累积展开后的整张场次清单，因此一条跨年
+  长课表展开出上万场也不会按场次数线性占用内存。
+- **发送期间的并发发布互不串单**：本流发送的是这次提交在请求内存里的快照，
+  发送期间即使别人发布了新课表（生效库切换），剩余场次仍按本次提交内容下发。
+- **客户端断开不影响已生效发布**：写入在开流前已提交，客户端中途断开只会停止
+  发送剩余场次，发布照常有效（响应头 `X-Active-Version`、`X-Total-Sessions`
+  分别给出本次生效版本与场次总数）。
+- 不带参数或 `?format=json` 时，响应与以往完全一致；非法 `format` 返回 422。
 
 ### 前台取单 / 没开课不给单
 
@@ -121,9 +156,10 @@ curl 'http://localhost:8000/api/guidance?campus=朝阳校区&course=成人英语
 
 ```bash
 pip install pytest httpx
-python -m pytest tests/ -q          # 11 个用例：发布/查询/两类核对失败/
-                                    # 首尾边界/多校区隔离/原子替换/回滚等
-python tests/e2e_http.py            # 对运行中的服务做端到端 HTTP 验证
+python -m pytest tests/ -q          # 单元/接口用例：默认 JSON 全流程 + NDJSON
+                                    # 流式契约/核对失败/写入回滚/并发快照/内存/断连等
+python tests/e2e_http.py            # 对运行中的服务做默认 JSON 端到端验证
+python tests/e2e_ndjson.py          # 对运行中的服务做 NDJSON 端到端验证（含真实断连）
 ```
 
 ## 设计说明与边界
@@ -135,4 +171,7 @@ python tests/e2e_http.py            # 对运行中的服务做端到端 HTTP 验
   返回 `404`。
 - 指引允许比实际开课范围大（一条指引覆盖整个日期段、段内多场课都命中它），
   但同一场课不允许有两条指引的日期段同时覆盖。
+- NDJSON 流式路径与默认 JSON 共用同一套核对规则，仅在“是否物化场次清单”上
+  不同：流式核对（`check_sessions_streaming`）用堆归并逐场扫描，额外内存只随
+  课表条目数（输入表规模）增长；默认 JSON 仍物化 `sessions` 以便整包返回。
 - 当前未做鉴权，假定部署在内网/由前台可信调用；如需公网暴露应在网关层加认证。
